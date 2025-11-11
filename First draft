@@ -1,8 +1,3 @@
-# =============================================================================
-# DATA ANALYSIS FOR FINANCE - PREDICTION & TRADING
-# SMM248 - Coursework: Stock Direction Logistic Model
-# =============================================================================
-
 import pandas as pd
 import numpy as np
 from statsmodels.api import Logit, add_constant
@@ -10,74 +5,70 @@ import matplotlib.pyplot as plt
 from datetime import datetime
 import warnings
 
-warnings.filterwarnings('ignore')
+warnings.filterwarnings('default')  # show warnings if something is off
 np.random.seed(42)
 
 # =============================================================================
 # STEP 1: DATA PREPARATION
 # =============================================================================
 
-def prepare_data(df: pd.DataFrame) -> pd.DataFrame:
+def prepare_data(df: pd.DataFrame, predictor_lag: int = 0) -> pd.DataFrame:
     """
-    Prepare the dataset for logistic regression modeling:
-      - Constructs binary target Y(i,t) for monthly up move
-      - Computes forward log return R(i,t+1) if not already provided
-      - Lags predictors by one month, per stock
-      - Drops rows with missing lagged features to avoid look ahead bias
+    Prepare dataset for logistic regression.
+
+    Alignment with trading:
+      - ret_fwd = log(price_{t+1} / price_t)  => return from t to t+1
+      - Y = (ret_fwd > 0)                     => did price rise over t->t+1?
+      - predictor_lag: how many periods to lag predictors before predicting ret_fwd.
+        predictor_lag = 0 means predictors at time t are used to predict ret_fwd (t->t+1).
 
     Expected columns in df:
       ticker, date, price,
       momentum_12m_excl1m, gross_profitability,
-      sentiment_change, yc_slope, m2_yoy,
-      (optional) ret_fwd
+      sentiment_change, yc_slope, m2_yoy
     """
 
-    expected_cols = {
+    required = {
         'ticker', 'date', 'price',
         'momentum_12m_excl1m', 'gross_profitability',
         'sentiment_change', 'yc_slope', 'm2_yoy'
     }
-    missing = expected_cols - set(df.columns)
-    assert len(missing) == 0, f"Missing columns in input df: {missing}"
+    missing = required - set(df.columns)
+    if missing:
+        raise ValueError(f"Missing columns: {missing}")
 
-    # Ensure date is datetime
+    df = df.copy()
+
+    # Ensure date is datetime and sort
     if not np.issubdtype(df['date'].dtype, np.datetime64):
         df['date'] = pd.to_datetime(df['date'])
-
-    # Sort for proper time ordering
     df = df.sort_values(['ticker', 'date']).reset_index(drop=True)
 
-    # Compute forward log return R(i,t+1) = log(P(i,t+1) / P(i,t))
-    if 'ret_fwd' not in df.columns:
-        df['price_next'] = df.groupby('ticker')['price'].shift(-1)
-        df['ret_fwd'] = np.log(df['price_next'] / df['price'])
+    # Forward return (t -> t+1)
+    df['price_next'] = df.groupby('ticker')['price'].shift(-1)
+    df['ret_fwd'] = np.log(df['price_next'] / df['price'])
 
-    # Construct binary target Y(i,t) based on price change from t-1 to t
-    df['price_prev'] = df.groupby('ticker')['price'].shift(1)
-    df['Y'] = (df['price'] > df['price_prev']).astype(int)
+    # Target is forward price movement over t -> t+1
+    df['Y'] = (df['ret_fwd'] > 0).astype(int)
 
-    # Predictors at time t
     predictors = [
-        'momentum_12m_excl1m',  # stock specific
-        'gross_profitability',   # stock specific
-        'sentiment_change',      # stock specific
-        'yc_slope',              # macro
-        'm2_yoy'                 # macro
+        'momentum_12m_excl1m',
+        'gross_profitability',
+        'sentiment_change',
+        'yc_slope',
+        'm2_yoy'
     ]
 
-    # Construct lagged predictors X(i,t-1), Z(t-1)
     lagged_cols = []
     for col in predictors:
-        lag_col = f'{col}_lag1'
-        df[lag_col] = df.groupby('ticker')[col].shift(1)
+        lag_col = f'{col}_lag{predictor_lag}'
+        df[lag_col] = df.groupby('ticker')[col].shift(predictor_lag)
         lagged_cols.append(lag_col)
 
-    # Drop rows where we cannot compute Y, lagged predictors, or forward returns
-    df = df.dropna(subset=['Y', 'price_prev', 'ret_fwd'] + lagged_cols)
+    # Drop rows that cannot be used
+    df = df.dropna(subset=['ret_fwd'] + lagged_cols)
 
-    # Store predictor column names on the DataFrame for later
     df.attrs['predictor_cols'] = lagged_cols
-
     return df
 
 
@@ -85,22 +76,26 @@ def prepare_data(df: pd.DataFrame) -> pd.DataFrame:
 # STEP 2: LOGISTIC MODEL ESTIMATION
 # =============================================================================
 
-def estimate_logit_insample(df: pd.DataFrame,
-                            ticker: str,
-                            predictor_cols: list):
+def estimate_logit_insample(df: pd.DataFrame, ticker: str, predictor_cols: list):
     """
     Fit logistic regression for a single stock using all available data.
 
     Returns:
-        model: fitted statsmodels Logit object
+        model: fitted statsmodels Logit object (or None if it fails)
         fitted_probs: in sample predicted probabilities P(Y=1)
+                      (NaNs if model estimation failed)
     """
     df_stock = df[df['ticker'] == ticker].copy()
-    X = add_constant(df_stock[predictor_cols])
+    X = add_constant(df_stock[predictor_cols], has_constant='add')
     Y = df_stock['Y']
-    model = Logit(Y, X).fit(disp=0)
-    fitted_probs = model.predict(X)
-    return model, fitted_probs
+
+    try:
+        model = Logit(Y, X).fit(disp=0, maxiter=100)
+        fitted_probs = model.predict(X)
+        return model, fitted_probs
+    except Exception as e:
+        print(f"Warning: logit failed for {ticker}: {e}")
+        return None, np.full(len(df_stock), np.nan)
 
 
 def expanding_window_backtest(df: pd.DataFrame,
@@ -119,7 +114,6 @@ def expanding_window_backtest(df: pd.DataFrame,
     n_total = len(df_stock)
     n_train_init = int(n_total * train_pct)
 
-    # If too few observations, return empty frame
     if n_total <= n_train_init:
         return pd.DataFrame(columns=[
             'ticker', 'date', 'Y_actual', 'Y_pred_prob',
@@ -132,15 +126,15 @@ def expanding_window_backtest(df: pd.DataFrame,
         df_train = df_stock.iloc[:i]
         df_test = df_stock.iloc[i:i+1]
 
-        X_train = add_constant(df_train[predictor_cols])
+        X_train = add_constant(df_train[predictor_cols], has_constant='add')
         Y_train = df_train['Y']
-        X_test = add_constant(df_test[predictor_cols])
+        X_test = add_constant(df_test[predictor_cols], has_constant='add')
 
         try:
-            model = Logit(Y_train, X_train).fit(disp=0)
+            model = Logit(Y_train, X_train).fit(disp=0, maxiter=100)
             pred_prob = model.predict(X_test).values[0]
-        except Exception:
-            # If estimation fails at this step, skip this month
+        except Exception as e:
+            print(f"Warning: expanding-window step failed for {ticker} at i={i}: {e}")
             continue
 
         predictions.append({
@@ -156,7 +150,7 @@ def expanding_window_backtest(df: pd.DataFrame,
 
 
 # =============================================================================
-# STEP 3: STATISTICAL EVALUATION (HIT RATES)
+# STEP 3: HIT RATE
 # =============================================================================
 
 def calculate_hit_rate(df_pred: pd.DataFrame,
@@ -168,7 +162,6 @@ def calculate_hit_rate(df_pred: pd.DataFrame,
     Hit rate = fraction of correct predictions of direction.
     """
     results = {}
-
     total = len(df_pred)
     if total == 0:
         results['overall'] = np.nan
@@ -187,7 +180,7 @@ def calculate_hit_rate(df_pred: pd.DataFrame,
 
 
 # =============================================================================
-# STEP 4: TRADING STRATEGY BACKTEST (ECONOMIC EVALUATION)
+# STEP 4: TRADING STRATEGY BACKTEST
 # =============================================================================
 
 def backtest_trading_strategy(df_pred: pd.DataFrame,
@@ -202,6 +195,8 @@ def backtest_trading_strategy(df_pred: pd.DataFrame,
          0 otherwise
 
     Portfolio return from t to t+1 is equal weighted across stocks.
+
+    Uses the same ret_fwd that defines Y, so horizon is aligned.
     """
     strat = df_pred.copy()
 
@@ -220,7 +215,7 @@ def backtest_trading_strategy(df_pred: pd.DataFrame,
 
 
 # =============================================================================
-# STEP 5: SAVING RESULTS AND VISUALISATION
+# STEP 5: SAVE RESULTS AND PLOTS
 # =============================================================================
 
 def save_outputs(df_oos_predictions: pd.DataFrame,
@@ -233,14 +228,6 @@ def save_outputs(df_oos_predictions: pd.DataFrame,
                  std_benchmark: float,
                  sharpe_benchmark: float,
                  tickers):
-    """
-    Save out of sample predictions, portfolio performance and summary statistics.
-    Also create plots:
-      - cumulative returns
-      - return distribution
-      - hit rate by stock
-      - rolling Sharpe ratio
-    """
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
 
     oos_file = f'predictions_oos_{stamp}.csv'
@@ -279,11 +266,11 @@ def save_outputs(df_oos_predictions: pd.DataFrame,
     })
     summary_stats.to_csv(summary_file, index=False)
 
-    # Plotting
+    # Plots
     fig, axes = plt.subplots(2, 2, figsize=(15, 10))
     fig.suptitle('Trading Strategy Performance Analysis', fontsize=16, fontweight='bold')
 
-    # 1. Cumulative returns
+    # 1 - Cumulative returns
     portfolio_performance = portfolio_performance.copy()
     portfolio_performance['cum_return_strategy'] = (
         1 + portfolio_performance['portfolio_return']
@@ -306,7 +293,7 @@ def save_outputs(df_oos_predictions: pd.DataFrame,
     axes[0, 0].legend()
     axes[0, 0].grid(True, alpha=0.3)
 
-    # 2. Monthly return distribution
+    # 2 - Monthly return distribution
     axes[0, 1].hist(portfolio_performance['portfolio_return'],
                     bins=30,
                     alpha=0.7,
@@ -322,7 +309,7 @@ def save_outputs(df_oos_predictions: pd.DataFrame,
     axes[0, 1].legend()
     axes[0, 1].grid(True, alpha=0.3)
 
-    # 3. Hit rate by stock
+    # 3 - Hit rate by stock
     tickers_for_plot = [t for t in tickers if t in hit_rates_oos]
     hit_rate_data = pd.DataFrame({
         'Ticker': tickers_for_plot,
@@ -341,7 +328,7 @@ def save_outputs(df_oos_predictions: pd.DataFrame,
     plt.setp(axes[1, 0].xaxis.get_majorticklabels(), rotation=45, ha='right')
     axes[1, 0].legend()
 
-    # 4. Rolling Sharpe ratio (12 month window)
+    # 4 - Rolling Sharpe (12 month window)
     rolling_mean = portfolio_performance['portfolio_return'].rolling(12).mean()
     rolling_std = portfolio_performance['portfolio_return'].rolling(12).std()
     rolling_sharpe = rolling_mean / rolling_std
@@ -369,13 +356,14 @@ def save_outputs(df_oos_predictions: pd.DataFrame,
 # =============================================================================
 
 def run_full_pipeline(df: pd.DataFrame,
+                      predictor_lag: int = 0,
                       train_pct: float = 0.6,
                       tau_lower: float = 0.4,
                       tau_upper: float = 0.6,
                       risk_free: float = 0.0):
     """
-    Complete analysis pipeline for the coursework:
-      1) Data preparation
+    Complete analysis pipeline:
+      1) Data preparation with chosen predictor lag
       2) In sample model estimation and hit rates
       3) Out of sample expanding window backtest
       4) Trading strategy and Sharpe ratio
@@ -383,23 +371,18 @@ def run_full_pipeline(df: pd.DataFrame,
     """
 
     print("\n=== STEP 1: DATA PREPARATION ===")
-    df_clean = prepare_data(df)
+    df_clean = prepare_data(df, predictor_lag=predictor_lag)
     predictor_cols = df_clean.attrs['predictor_cols']
     tickers = df_clean['ticker'].unique()
     print(f"Number of stocks: {len(tickers)}")
     print(f"Date range: {df_clean['date'].min().date()} to {df_clean['date'].max().date()}")
     print(f"Total observations after cleaning: {len(df_clean)}")
 
-    # -------------------------------------------------------------------------
     # In sample estimation
-    # -------------------------------------------------------------------------
     print("\n=== STEP 2: IN-SAMPLE MODEL ESTIMATION ===")
-    models_insample = {}
     insample_list = []
-
     for ticker in tickers:
         model, probs = estimate_logit_insample(df_clean, ticker, predictor_cols)
-        models_insample[ticker] = model
 
         df_stock = df_clean[df_clean['ticker'] == ticker].copy()
         df_stock['Y_pred_prob_insample'] = probs
@@ -413,11 +396,14 @@ def run_full_pipeline(df: pd.DataFrame,
                       'Y_pred_binary_insample']]
         )
 
-        print(f"{ticker}: Pseudo R^2 = {model.prsquared:.4f}")
+        if model is not None:
+            print(f"{ticker}: Pseudo R^2 = {model.prsquared:.4f}")
+        else:
+            print(f"{ticker}: model estimation failed")
 
     df_insample = pd.concat(insample_list, ignore_index=True)
 
-    # In sample hit rate for reference
+    # In sample hit rate
     df_insample_for_hr = df_insample.rename(
         columns={'Y': 'Y_actual', 'Y_pred_binary_insample': 'Y_pred_binary'}
     )
@@ -429,9 +415,7 @@ def run_full_pipeline(df: pd.DataFrame,
     for t in tickers:
         print(f"  {t}: {hit_rates_insample[t]:.2%}")
 
-    # -------------------------------------------------------------------------
     # Out of sample expanding window evaluation
-    # -------------------------------------------------------------------------
     print("\n=== STEP 3: OUT-OF-SAMPLE (EXPANDING WINDOW) EVALUATION ===")
     oos_list = []
     for ticker in tickers:
@@ -451,9 +435,7 @@ def run_full_pipeline(df: pd.DataFrame,
         if t in hit_rates_oos:
             print(f"  {t}: {hit_rates_oos[t]:.2%}")
 
-    # -------------------------------------------------------------------------
     # Trading strategy backtest
-    # -------------------------------------------------------------------------
     print("\n=== STEP 4: TRADING STRATEGY BACKTEST ===")
     portfolio_performance = backtest_trading_strategy(df_oos,
                                                       tau_lower=tau_lower,
@@ -464,7 +446,6 @@ def run_full_pipeline(df: pd.DataFrame,
     mean_benchmark = portfolio_performance['benchmark_return'].mean()
     std_benchmark = portfolio_performance['benchmark_return'].std()
 
-    # Sharpe ratios with simple excess return over risk free
     sharpe_ratio = ((mean_return - risk_free) / std_return) if std_return > 0 else np.nan
     sharpe_benchmark = ((mean_benchmark - risk_free) / std_benchmark) if std_benchmark > 0 else np.nan
 
@@ -475,9 +456,7 @@ def run_full_pipeline(df: pd.DataFrame,
     print(f"Benchmark monthly volatility:    {std_benchmark*100:7.3f}%")
     print(f"Benchmark Sharpe ratio:          {sharpe_benchmark:7.3f}")
 
-    # -------------------------------------------------------------------------
     # Save results and plots
-    # -------------------------------------------------------------------------
     print("\n=== STEP 5: SAVING RESULTS AND PLOTS ===")
     save_outputs(df_oos,
                  portfolio_performance,
